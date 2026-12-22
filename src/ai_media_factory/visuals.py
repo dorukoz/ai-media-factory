@@ -1,15 +1,55 @@
 import random
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .assets import AssetInput, AssetProvenance, provenance
+from .models import ContentProject
 
 VIDEO_SIZE = (1920, 1080)
+RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
+    "1080p": (1920, 1080),
+    "1440p": (2560, 1440),
+}
 THUMBNAIL_SIZE = (1280, 720)
 
 
-def prepare_visual(output_dir: Path, asset: AssetInput | None) -> AssetProvenance:
+@dataclass(frozen=True)
+class VisualResult:
+    scenes: list[Path]
+    thumbnail: Path
+    provenance: list[AssetProvenance]
+    placeholder: bool = False
+    details: dict = field(default_factory=dict)
+    timings_seconds: dict[str, float] = field(default_factory=dict)
+
+
+class VisualProvider(Protocol):
+    def create(self, project: ContentProject, output_dir: Path) -> VisualResult:
+        """Create one or more scene frames and a thumbnail with provenance."""
+
+
+@dataclass(frozen=True)
+class LocalVisualProvider:
+    asset: AssetInput | None = None
+    video_size: tuple[int, int] = VIDEO_SIZE
+
+    def create(self, _project: ContentProject, output_dir: Path) -> VisualResult:
+        record = prepare_visual(output_dir, self.asset, video_size=self.video_size)
+        return VisualResult(
+            scenes=[output_dir / "background.jpg"],
+            thumbnail=output_dir / "thumbnail.jpg",
+            provenance=[record],
+            placeholder=record.placeholder,
+            details={"provider": "import" if self.asset else "placeholder", "scene_count": 1},
+        )
+
+
+def prepare_visual(
+    output_dir: Path, asset: AssetInput | None, *, video_size: tuple[int, int] = VIDEO_SIZE,
+) -> AssetProvenance:
     background = output_dir / "background.jpg"
     if asset is None:
         artwork = placeholder()
@@ -21,15 +61,27 @@ def prepare_visual(output_dir: Path, asset: AssetInput | None) -> AssetProvenanc
             if getattr(original, "is_animated", False):
                 raise ValueError("Image input must be a single frame.")
             artwork = ImageOps.exif_transpose(original).convert("RGB")
-        record = provenance(source, "source_image", source=asset.source, license=asset.license, credit=asset.credit)
+        record = provenance(
+            source,
+            "source_image",
+            source=asset.source,
+            license=asset.license,
+            credit=asset.credit,
+            provider="import",
+        )
 
-    artwork = ImageOps.fit(artwork, VIDEO_SIZE, method=Image.Resampling.LANCZOS)
+    artwork = ImageOps.fit(artwork, video_size, method=Image.Resampling.LANCZOS)
     artwork.save(background, quality=91)
     artwork.resize(THUMBNAIL_SIZE, Image.Resampling.LANCZOS).save(output_dir / "thumbnail.jpg", quality=90)
     if asset is None:
         record = provenance(
-            background, "background", source="Locally drawn café window illustration",
-            license="Original project-generated illustration", credit="AI Media Factory", placeholder=True,
+            background,
+            "background",
+            source="Locally drawn café window illustration",
+            license="Original project-generated illustration",
+            credit="AI Media Factory",
+            placeholder=True,
+            provider="placeholder",
         )
     return record
 
