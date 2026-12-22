@@ -22,6 +22,14 @@ class AssetProvenance(BaseModel):
     sha256: str
     file: str
     placeholder: bool = False
+    provider: str | None = None
+    model: str | None = None
+    prompt: str | None = None
+    seed: int | None = None
+    reference_file: str | None = None
+    reference_sha256: str | None = None
+    interaction_id: str | None = None
+    disclosure_note: str | None = None
 
 
 def file_digest(path: Path) -> str:
@@ -30,11 +38,38 @@ def file_digest(path: Path) -> str:
 
 
 def provenance(
-    path: Path, role: str, *, source: str, license: str, credit: str, placeholder: bool = False,
+    path: Path,
+    role: str,
+    *,
+    source: str,
+    license: str,
+    credit: str,
+    placeholder: bool = False,
+    provider: str | None = None,
+    model: str | None = None,
+    prompt: str | None = None,
+    seed: int | None = None,
+    reference_file: str | None = None,
+    reference_sha256: str | None = None,
+    interaction_id: str | None = None,
+    disclosure_note: str | None = None,
 ) -> AssetProvenance:
     return AssetProvenance(
-        role=role, source=source, license=license, credit=credit, sha256=file_digest(path),
-        file=path.name, placeholder=placeholder,
+        role=role,
+        source=source,
+        license=license,
+        credit=credit,
+        sha256=file_digest(path),
+        file=path.name,
+        placeholder=placeholder,
+        provider=provider,
+        model=model,
+        prompt=prompt,
+        seed=seed,
+        reference_file=reference_file,
+        reference_sha256=reference_sha256,
+        interaction_id=interaction_id,
+        disclosure_note=disclosure_note,
     )
 
 
