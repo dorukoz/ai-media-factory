@@ -1,0 +1,21 @@
+{
+  "id": "bosphorus-sessions",
+  "name": "Bosphorus Sessions",
+  "genres": [
+    "Original Turkish-inspired jazz",
+    "Cozy café jazz",
+    "Relaxing instrumental music"
+  ],
+  "visual_style": [
+    "Istanbul",
+    "Rainy windows",
+    "Warm cafés",
+    "Nostalgic interiors",
+    "Bosphorus scenery"
+  ],
+  "target_audience": "International",
+  "metadata_language": "en",
+  "default_duration_seconds": 300,
+  "default_upload_privacy": "private"
+}
+
