@@ -20,7 +20,14 @@ def _duration(value: str | float | None) -> float | None:
     return seconds if math.isfinite(seconds) else None
 
 
-def verify_media(video: Path, music: Path, target_seconds: int, tools: MediaTools) -> dict:
+def verify_media(
+    video: Path,
+    music: Path,
+    target_seconds: int,
+    tools: MediaTools,
+    *,
+    target_size: tuple[int, int] = VIDEO_SIZE,
+) -> dict:
     checks = {}
     errors = []
 
@@ -51,7 +58,7 @@ def verify_media(video: Path, music: Path, target_seconds: int, tools: MediaTool
     check("streams", len(videos) == len(audios) == 1, {"video": len(videos), "audio": len(audios)},
           {"video": 1, "audio": 1})
     resolution = (video_stream.get("width"), video_stream.get("height"))
-    check("resolution", resolution == VIDEO_SIZE, resolution, VIDEO_SIZE)
+    check("resolution", resolution == target_size, resolution, target_size)
     check("video_codec", video_stream.get("codec_name") == "h264", video_stream.get("codec_name"), "h264")
     check("audio_codec", audio_stream.get("codec_name") == "aac", audio_stream.get("codec_name"), "aac")
     check_duration("container_duration", media_format.get("duration"))
