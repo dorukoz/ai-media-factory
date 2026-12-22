@@ -25,6 +25,25 @@ ai-media-factory status "$project_id"
 
 The default soundtrack uses scored MIDI and the MIT-licensed FluidR3Mono GM instrument bank. The workflow verifies the default bank's SHA-256 digest. An alternate instrument bank accepts `--soundfont`, `--soundfont-license`, `--soundfont-source`, and optional `--soundfont-credit`. [MuseScore SoundFont reference](https://musescore.org/en/handbook/3/soundfonts-and-sfz-files), [License and attribution](https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General_License.md).
 
+### AI-generated sessions (Lyria + Nano Banana)
+
+Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in your shell and choose the Phase 3 providers explicitly. Local FluidSynth/placeholder and `--music`/`--image` import paths remain unchanged.
+
+```sh
+export GEMINI_API_KEY="your-key-here"
+
+ai-media-factory produce-video --topic 'Late Night in Karaköy' \
+  --audio-provider lyria \
+  --visual-provider nano_banana \
+  --reference-audio ./inputs/guitar_riff.wav \
+  --duration-seconds 300
+```
+
+- **Lyria (`lyria-4`)** generates a cozy, late-night Turkish-inspired café jazz instrumental (no vocals), optionally seeded by a local WAV/MP3 `--reference-audio` (minimum 3 seconds), saves raw output (`lyria_raw.*`), and masters a stereo WAV normalized to `-14 LUFS` (two-pass FFmpeg `loudnorm` with smooth fade-in/fade-out).
+- **Nano Banana (`gemini-nano-banana-3`)** generates a 16:9 master Istanbul café-window scene (`scene_01.jpg`), two composition-locked time-of-day/rain variations (`scene_02.jpg`, `scene_03.jpg`), and a 16:9 YouTube thumbnail (`thumbnail.jpg`) with `"BOSPHORUS SESSIONS"` and topic subtitle typography on the upper left.
+- **Dynamic rendering:** Multi-scene videos crossfade smoothly (`xfade`) with subtle Ken Burns motion (`zoompan`), optional warm color grading (`--warm-grade`, enabled by default for `nano_banana`), and a title overlay (`--title-overlay` / `--no-title-overlay`, using `drawtext` when available or a Pillow PNG overlay fallback). `nano_banana` defaults to `1440p` (`2560x1440`) high-bitrate H.264/AAC; override with `--resolution 1080p` or `--resolution 1440p`.
+- **Provenance & disclosure:** Every generated prompt, model ID, interaction ID, reference hash, SHA-256 digest, and YouTube synthetic-content disclosure note is logged to both `asset_provenance.json` and SQLite (`asset_provenance`). `metadata.json` flags `synthetic_media_disclosure: true` when AI providers are used.
+
 ### Bring your own assets
 
 Supply a WAV or MP3 with at least the target duration and optionally a still JPEG, PNG, or WebP. Provide the actual source and license terms or permission for each imported asset. The default image is a labeled café-window illustration.
@@ -62,6 +81,11 @@ Defaults work with FFmpeg on `PATH`. Export overrides in the current shell. `.en
 | `AMF_FFMPEG_BINARY` | `ffmpeg` | FFmpeg command name or executable path. |
 | `AMF_FFPROBE_BINARY` | `ffprobe` | FFprobe command name or executable path. |
 | `AMF_FLUIDSYNTH_BINARY` | `fluidsynth` | FluidSynth command name or executable path. |
+| `GEMINI_API_KEY` | *(unset)* | API key for Lyria and Nano Banana (`GOOGLE_API_KEY` accepted as fallback). Never commit real keys or `.env`. |
+| `AMF_AUDIO_PROVIDER` | `fluidsynth` | Audio provider: `fluidsynth`, `lyria`, or `import`. |
+| `AMF_VISUAL_PROVIDER` | `placeholder` | Visual provider: `placeholder`, `nano_banana`, or `import`. |
+| `AMF_LYRIA_MODEL` | `lyria-4` | Configurable Lyria model ID. |
+| `AMF_NANO_BANANA_MODEL` | `gemini-nano-banana-3` | Configurable Nano Banana model ID. |
 
 ## Project layout
 

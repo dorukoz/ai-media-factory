@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 1. Local mock preview | Complete | Original CLI workflow and 24 regression tests retained. |
 | 2. Local video production | Complete | Original five-minute MIDI composition rendered to 1080p H.264/AAC, technical QA passed, creative review pending. WAV/MP3 and still-image imports verified on short fixtures. |
-| 3. Approved generation providers | Pending approval | Review a complete local video and decide whether an external provider would address a specific quality gap. |
+| 3. Approved generation providers | Implemented (offline-verified) | Lyria (`lyria-4`) and Nano Banana (`gemini-nano-banana-3`) providers, `-14 LUFS` two-pass mastering, multi-scene Ken Burns/`xfade` 1080p/1440p renderer, SQLite provenance table, and mocked unit tests added. Live paid-API smoke test awaits operator key and approval. |
 
 ### Phase 2 measurements
 
@@ -48,6 +48,8 @@ Implement the existing `MusicProvider.create` contract after explicit approval. 
 - Validate render time and disk usage for 60–120 minute videos with realistic assets. Evaluate soundtrack reuse, sequencing, and loop transitions by listening to the results.
 - Agree on provider selection, commercial-use terms, asset provenance, disclosure requirements, and spending limits before enabling real generation.
 - Introduce schema migrations when the database shape changes. Evaluate persistence and scheduling limits once measured workload calls for them.
+- Track actual per-request API cost (including rejected/retried takes) once live Lyria and Nano Banana runs begin. Currently `production_report.json` marks external-provider runs with `api_status: "external_provider_used"` rather than reporting `$0`.
+- Verify live `lyria-4` and `gemini-nano-banana-3` API calls end-to-end with a real key before producing full 45–60 minute mixes. Keep `synthetic_media_disclosure` enabled on YouTube uploads.
 
 ## Later phases
 

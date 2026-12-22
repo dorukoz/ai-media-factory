@@ -158,3 +158,39 @@ def test_renderer_failure_does_not_publish_partial_video(media_tools, tmp_path):
         render_production_video(tmp_path / "missing.jpg", tmp_path / "missing.wav", output, 2, media_tools)
     assert not output.exists()
     assert not list(tmp_path.glob("*.partial.mp4"))
+
+
+def test_multi_scene_dynamic_render_loudnorm_and_1440p_qa(media_tools, tmp_path):
+    from ai_media_factory.music import master_audio
+
+    raw = tmp_path / "raw.wav"
+    music = tmp_path / "music.wav"
+    write_tone(raw, seconds=3, level=6000)
+    info = master_audio(media_tools, raw, music, 3, normalize_lufs=-14.0, sample_rate=48_000)
+    assert info["method"] == "ffmpeg_loudnorm_2pass"
+    assert info["target_lufs"] == -14.0
+    with wave.open(str(music), "rb") as wav:
+        assert wav.getnchannels() == 2
+        assert wav.getframerate() == 48_000
+
+    scenes = []
+    for idx, color in enumerate(("#25364a", "#1c2838", "#352928"), start=1):
+        path = tmp_path / f"scene_0{idx}.jpg"
+        Image.new("RGB", (320, 180), color).save(path, format="JPEG")
+        scenes.append(path)
+
+    video = tmp_path / "multi_1440p.mp4"
+    target_size = (2560, 1440)
+    render_production_video(
+        scenes,
+        music,
+        video,
+        3,
+        media_tools,
+        video_size=target_size,
+        title_overlay="Rain on the Bosphorus — Bosphorus Sessions",
+        warm_grade=True,
+    )
+    report = verify_media(video, music, 3, media_tools, target_size=target_size)
+    assert report["passed"], f"QA failed: {report}"
+    assert report["checks"]["resolution"]["observed"] == target_size

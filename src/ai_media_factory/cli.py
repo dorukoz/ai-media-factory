@@ -10,12 +10,15 @@ from uuid import UUID
 from .assets import AssetInput
 from .config import Settings, load_channel
 from .logging_setup import configure_logging
+from .lyria import LyriaMusicProvider
 from .models import ReviewStatus
-from .music import SOUNDFONT_NAME, ImportMusicProvider, LocalMIDIMusicProvider
+from .music import SOUNDFONT_NAME, ImportMusicProvider, LocalMIDIMusicProvider, MusicProvider
+from .nano_banana import NanoBananaVisualProvider
 from .pipeline import ProductionError, produce_project
 from .production import produce_video
 from .rendering import render_video
 from .storage import ProjectStore
+from .visuals import RESOLUTION_PRESETS, LocalVisualProvider, VisualProvider
 
 logger = logging.getLogger(__name__)
 DEFAULT_CHANNEL = Path("channels/bosphorus-sessions.json")
@@ -46,11 +49,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     status = commands.add_parser("status", help="Show a stored project as JSON")
     status.add_argument("project_id", type=UUID)
-    production = commands.add_parser("produce-video", help="Produce and verify a full local instrumental video")
+    production = commands.add_parser("produce-video", help="Produce and verify a full instrumental video")
     production.add_argument("--topic", default="Rainy evening on the Bosphorus")
     production.add_argument("--duration-seconds", type=int, help="Override the channel's duration")
     production.add_argument("--channel-config", type=Path, default=DEFAULT_CHANNEL)
-    production.add_argument("--seed", type=int, default=42, help="Seed for the MIDI arrangement")
+    production.add_argument("--seed", type=int, default=42, help="Seed for the MIDI arrangement or Lyria")
+    production.add_argument(
+        "--audio-provider", choices=("fluidsynth", "lyria", "import"),
+        help="Override AMF_AUDIO_PROVIDER (default: fluidsynth, or import when --music is given)",
+    )
+    production.add_argument(
+        "--visual-provider", choices=("placeholder", "nano_banana", "import"),
+        help="Override AMF_VISUAL_PROVIDER (default: placeholder, or import when --image is given)",
+    )
+    production.add_argument(
+        "--reference-audio", type=Path,
+        help="Optional local WAV/MP3 instrumental guitar or chord reference for Lyria",
+    )
+    production.add_argument(
+        "--resolution", choices=tuple(RESOLUTION_PRESETS),
+        help="Output resolution (default: 1440p for nano_banana, 1080p otherwise)",
+    )
+    production.add_argument(
+        "--warm-grade", action="store_true",
+        help="Apply a subtle warm color grade (FFmpeg eq filter)",
+    )
+    production.add_argument(
+        "--title-overlay",
+        help="Text overlay showing the track/session title",
+    )
+    production.add_argument(
+        "--no-title-overlay", action="store_true",
+        help="Disable the automatic title overlay for AI-generated multi-scene videos",
+    )
     for name, help_text in (
         ("music", "Rights-cleared WAV or MP3 file"),
         ("image", "Rights-cleared JPEG, PNG, or still WebP file"),
@@ -86,20 +117,87 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(project_id)
         elif args.command == "produce-video":
+            channel = load_channel(args.channel_config)
             audio = _asset_input(args, "music")
             image = _asset_input(args, "image")
-            if audio:
-                if any((args.soundfont, args.soundfont_license, args.soundfont_source, args.soundfont_credit)):
-                    raise ValueError("SoundFont options apply to locally composed MIDI audio.")
-                provider = ImportMusicProvider(audio)
+            has_soundfont_args = any(
+                (args.soundfont, args.soundfont_license, args.soundfont_source, args.soundfont_credit)
+            )
+
+            audio_provider_name = args.audio_provider or ("import" if audio else settings.audio_provider)
+            visual_provider_name = args.visual_provider or ("import" if image else settings.visual_provider)
+
+            if audio and audio_provider_name != "import":
+                raise ValueError("--music cannot be combined with --audio-provider other than import.")
+            if audio_provider_name == "import" and audio is None:
+                raise ValueError("--audio-provider import requires --music, --music-license, and --music-source.")
+            if has_soundfont_args and audio_provider_name != "fluidsynth":
+                raise ValueError("SoundFont options apply to locally composed MIDI audio.")
+            if args.reference_audio is not None and audio_provider_name != "lyria":
+                raise ValueError("--reference-audio is only supported with --audio-provider lyria.")
+
+            if image and visual_provider_name != "import":
+                raise ValueError("--image cannot be combined with --visual-provider other than import.")
+            if visual_provider_name == "import" and image is None:
+                raise ValueError("--visual-provider import requires --image, --image-license, and --image-source.")
+
+            resolution_name = args.resolution or ("1440p" if visual_provider_name == "nano_banana" else "1080p")
+            video_size = RESOLUTION_PRESETS[resolution_name]
+
+            music_provider: MusicProvider
+            if audio_provider_name == "import":
+                assert audio is not None
+                music_provider = ImportMusicProvider(audio)
+            elif audio_provider_name == "lyria":
+                api_key = settings.require_gemini_api_key("Lyria music generation")
+                music_provider = LyriaMusicProvider(
+                    api_key=api_key,
+                    model=settings.lyria_model,
+                    reference_audio=args.reference_audio,
+                    seed=args.seed,
+                )
             else:
                 soundfont = _asset_input(args, "soundfont")
-                provider = LocalMIDIMusicProvider(
+                music_provider = LocalMIDIMusicProvider(
                     soundfont or settings.database_path.parent / "assets" / SOUNDFONT_NAME,
-                    settings.fluidsynth_binary, args.seed,
+                    settings.fluidsynth_binary,
+                    args.seed,
                 )
+
+            visual_provider: VisualProvider
+            if visual_provider_name == "nano_banana":
+                api_key = settings.require_gemini_api_key("Nano Banana visual generation")
+                visual_provider = NanoBananaVisualProvider(
+                    api_key=api_key,
+                    model=settings.nano_banana_model,
+                    video_size=video_size,
+                )
+            elif visual_provider_name == "import":
+                visual_provider = LocalVisualProvider(image, video_size=video_size)
+            else:
+                visual_provider = LocalVisualProvider(None, video_size=video_size)
+
+            if args.no_title_overlay:
+                title_overlay = None
+            elif args.title_overlay is not None:
+                title_overlay = args.title_overlay
+            elif visual_provider_name == "nano_banana":
+                title_overlay = f"{args.topic} — {channel.name}"
+            else:
+                title_overlay = None
+
             project_id = produce_video(
-                store, settings, load_channel(args.channel_config), args.topic, args.duration_seconds, provider, image,
+                store,
+                settings,
+                channel,
+                args.topic,
+                args.duration_seconds,
+                music_provider,
+                image,
+                visual_provider=visual_provider,
+                video_size=video_size,
+                title_overlay=title_overlay,
+                warm_grade=args.warm_grade or visual_provider_name == "nano_banana",
             )
             print(project_id)
         elif args.command == "review":
@@ -114,6 +212,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             creative_review = store.get_review(args.project_id)
             if creative_review is not None:
                 output["creative_review"] = creative_review
+            provenance_rows = store.get_provenance(args.project_id)
+            if provenance_rows:
+                output["provenance"] = provenance_rows
             print(json.dumps(output, indent=2, ensure_ascii=False))
     except ProductionError:
         return 1
