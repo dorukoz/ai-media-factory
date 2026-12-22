@@ -42,3 +42,56 @@ def test_cli_returns_nonzero_for_unknown_project(monkeypatch, capsys, tmp_path):
     assert error["event"] == "project_not_found"
     assert error["project_id"] == project_id
 
+
+def test_cli_produce_video_wires_lyria_nano_banana_and_reference_audio(
+    monkeypatch, capsys, tmp_path, channel_path
+):
+    captured = {}
+    ref_audio = tmp_path / "riff.wav"
+    ref_audio.write_bytes(b"riff")
+    fake_id = uuid4()
+
+    def fake_produce_video(store, settings, channel, topic, duration, music_provider, image, **kwargs):
+        captured["music_provider"] = music_provider
+        captured["visual_provider"] = kwargs["visual_provider"]
+        captured["video_size"] = kwargs["video_size"]
+        captured["title_overlay"] = kwargs["title_overlay"]
+        captured["warm_grade"] = kwargs["warm_grade"]
+        return fake_id
+
+    monkeypatch.setenv("AMF_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GEMINI_API_KEY", "unit-test-key")
+    monkeypatch.setattr(cli, "produce_video", fake_produce_video)
+
+    code = cli.main([
+        "produce-video",
+        "--topic", "Rainy Kadikoy",
+        "--duration-seconds", "10",
+        "--channel-config", str(channel_path),
+        "--audio-provider", "lyria",
+        "--visual-provider", "nano_banana",
+        "--reference-audio", str(ref_audio),
+    ])
+    assert code == 0
+    assert capsys.readouterr().out.strip() == str(fake_id)
+    assert type(captured["music_provider"]).__name__ == "LyriaMusicProvider"
+    assert captured["music_provider"].reference_audio == ref_audio
+    assert type(captured["visual_provider"]).__name__ == "NanoBananaVisualProvider"
+    assert captured["video_size"] == (2560, 1440)
+    assert captured["warm_grade"] is True
+    assert "Rainy Kadikoy" in captured["title_overlay"]
+
+
+def test_cli_rejects_reference_audio_with_fluidsynth(monkeypatch, capsys, tmp_path, channel_path):
+    monkeypatch.setenv("AMF_DATA_DIR", str(tmp_path))
+    ref_audio = tmp_path / "riff.wav"
+    ref_audio.write_bytes(b"riff")
+    code = cli.main([
+        "produce-video",
+        "--channel-config", str(channel_path),
+        "--audio-provider", "fluidsynth",
+        "--reference-audio", str(ref_audio),
+    ])
+    assert code == 1
+    assert "reference-audio" in capsys.readouterr().err
+

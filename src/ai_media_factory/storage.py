@@ -1,9 +1,11 @@
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from .assets import AssetProvenance
 from .models import ChannelConfig, ContentProject, ProjectStatus, ReviewStatus
 
 
@@ -42,6 +44,30 @@ class ProjectStore:
                     status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
                     reviewed_at TEXT,
                     note TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_provenance (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id TEXT NOT NULL REFERENCES projects(id),
+                    role TEXT NOT NULL,
+                    file TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    provider TEXT,
+                    model TEXT,
+                    source TEXT NOT NULL,
+                    license TEXT NOT NULL,
+                    credit TEXT NOT NULL,
+                    prompt TEXT,
+                    seed INTEGER,
+                    reference_file TEXT,
+                    reference_sha256 TEXT,
+                    interaction_id TEXT,
+                    disclosure_note TEXT,
+                    placeholder INTEGER NOT NULL DEFAULT 0,
+                    recorded_at TEXT NOT NULL
                 )
                 """
             )
@@ -106,6 +132,62 @@ class ProjectStore:
             )
             if cursor.rowcount != 1:
                 raise ValueError(f"Project {project_id} has no production review record.")
+
+    def record_provenance(self, project_id: UUID, records: Sequence[AssetProvenance]) -> None:
+        recorded_at = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as connection, connection:
+            connection.execute("DELETE FROM asset_provenance WHERE project_id = ?", (str(project_id),))
+            connection.executemany(
+                """
+                INSERT INTO asset_provenance (
+                    project_id, role, file, sha256, provider, model, source, license, credit,
+                    prompt, seed, reference_file, reference_sha256, interaction_id,
+                    disclosure_note, placeholder, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(project_id),
+                        record.role,
+                        record.file,
+                        record.sha256,
+                        record.provider,
+                        record.model,
+                        record.source,
+                        record.license,
+                        record.credit,
+                        record.prompt,
+                        record.seed,
+                        record.reference_file,
+                        record.reference_sha256,
+                        record.interaction_id,
+                        record.disclosure_note,
+                        int(record.placeholder),
+                        recorded_at,
+                    )
+                    for record in records
+                ],
+            )
+
+    def get_provenance(self, project_id: UUID) -> list[dict]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT role, file, sha256, provider, model, source, license, credit,
+                       prompt, seed, reference_file, reference_sha256, interaction_id,
+                       disclosure_note, placeholder, recorded_at
+                FROM asset_provenance
+                WHERE project_id = ?
+                ORDER BY id ASC
+                """,
+                (str(project_id),),
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["placeholder"] = bool(item["placeholder"])
+            results.append(item)
+        return results
 
     def _transition(
         self,

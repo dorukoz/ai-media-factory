@@ -109,3 +109,106 @@ def test_failed_qa_blocks_final_file_and_manual_review(store, channel, tmp_path,
     assert json.loads((failed_dir / "qa_report.json").read_text()) == report
     assert not (failed_dir / "final_video.mp4").exists()
     assert store.get_review(UUID(failed_dir.name)) is None
+
+
+def test_produce_video_persists_ai_provenance_disclosure_and_multi_scene_render(
+    store, channel, tmp_path, monkeypatch, simulated_tools
+):
+    from ai_media_factory.assets import AssetProvenance
+    from ai_media_factory.visuals import VisualResult
+
+    class FakeAIMusic:
+        def create(self, _project, directory, _tools):
+            audio = directory / "music.wav"
+            audio.write_bytes(b"audio")
+            return MusicResult(
+                audio,
+                [
+                    AssetProvenance(
+                        role="generated_audio",
+                        source="Google Lyria (lyria-4)",
+                        license="API terms",
+                        credit="Lyria",
+                        sha256="a" * 64,
+                        file="music.wav",
+                        provider="lyria",
+                        model="lyria-4",
+                        prompt="late night Turkish cafe jazz",
+                        disclosure_note="AI audio disclosure required.",
+                    )
+                ],
+                {"provider": "lyria", "model": "lyria-4", "synthetic_media_disclosure": True},
+            )
+
+    class FakeAIVisual:
+        def create(self, _project, directory):
+            scenes = []
+            for idx in (1, 2, 3):
+                path = directory / f"scene_0{idx}.jpg"
+                path.write_bytes(b"scene")
+                scenes.append(path)
+            thumb = directory / "thumbnail.jpg"
+            thumb.write_bytes(b"thumb")
+            return VisualResult(
+                scenes=scenes,
+                thumbnail=thumb,
+                provenance=[
+                    AssetProvenance(
+                        role="scene_01",
+                        source="Google Nano Banana",
+                        license="API terms",
+                        credit="Nano Banana",
+                        sha256="b" * 64,
+                        file="scene_01.jpg",
+                        provider="nano_banana",
+                        model="gemini-nano-banana-3",
+                        prompt="Istanbul cafe window",
+                        disclosure_note="AI artwork disclosure required.",
+                    )
+                ],
+                placeholder=False,
+                details={"provider": "nano_banana", "scene_count": 3, "synthetic_media_disclosure": True},
+            )
+
+    captured_render = {}
+
+    def render(scenes, _audio, destination, _duration, _tools, **kwargs):
+        captured_render["scenes"] = scenes
+        captured_render["kwargs"] = kwargs
+        destination.write_bytes(b"video")
+
+    monkeypatch.setattr(production, "render_production_video", render)
+    monkeypatch.setattr(production, "verify_media", lambda *_, **__: {"passed": True, "checks": {}})
+
+    settings = Settings(data_dir=tmp_path)
+    project_id = production.produce_video(
+        store,
+        settings,
+        channel,
+        "Rainy Bosphorus",
+        5,
+        FakeAIMusic(),
+        visual_provider=FakeAIVisual(),
+        video_size=(2560, 1440),
+        title_overlay="Rainy Bosphorus — Bosphorus Sessions",
+        warm_grade=True,
+    )
+
+    assert len(captured_render["scenes"]) == 3
+    assert captured_render["kwargs"]["video_size"] == (2560, 1440)
+    assert captured_render["kwargs"]["warm_grade"] is True
+
+    provenance_rows = store.get_provenance(project_id)
+    assert [row["role"] for row in provenance_rows] == ["generated_audio", "scene_01"]
+    assert provenance_rows[0]["provider"] == "lyria"
+    assert provenance_rows[1]["provider"] == "nano_banana"
+
+    artifact_dir = store.get(project_id).artifact_dir
+    metadata = json.loads((artifact_dir / "metadata.json").read_text())
+    assert metadata["synthetic_media_disclosure"] is True
+    assert metadata["resolution"] == "2560x1440"
+    assert metadata["scenes"] == ["scene_01.jpg", "scene_02.jpg", "scene_03.jpg"]
+    assert len(metadata["disclosure_notes"]) == 2
+
+    report = json.loads((artifact_dir / "production_report.json").read_text())
+    assert report["costs_usd"]["api_status"] == "external_provider_used"

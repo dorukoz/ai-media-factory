@@ -1,3 +1,5 @@
+import json
+import math
 import os
 import shutil
 from dataclasses import dataclass, field
@@ -121,24 +123,90 @@ class LocalMIDIMusicProvider:
         )
 
 
-def master_audio(tools: MediaTools, source: Path, output: Path, duration: int) -> None:
+def _parse_loudnorm_stats(stderr: str) -> dict[str, float] | None:
+    start = stderr.rfind("{")
+    end = stderr.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        raw = json.loads(stderr[start : end + 1])
+        keys = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        stats = {key: float(raw[key]) for key in keys}
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not all(math.isfinite(value) for value in stats.values()):
+        return None
+    return stats
+
+
+def master_audio(
+    tools: MediaTools,
+    source: Path,
+    output: Path,
+    duration: int,
+    *,
+    normalize_lufs: float | None = None,
+    true_peak_db: float = -1.5,
+    lra: float = 11.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> dict:
     fade_in = min(0.6, duration * 0.1)
     fade_out = min(2.5, duration * 0.24)
-    filters = (
-        "apad,"
-        f"atrim=duration={duration},afade=t=in:d={fade_in:.3f},"
-        f"afade=t=out:st={duration - fade_out:.3f}:d={fade_out:.3f}"
-    )
+    filter_parts: list[str] = []
+    mastering_info: dict = {"method": "ffmpeg_fades_only", "target_lufs": None, "sample_rate": sample_rate}
+
+    if normalize_lufs is not None:
+        measure_filter = (
+            f"apad,atrim=duration={duration},"
+            f"loudnorm=I={normalize_lufs:.2f}:TP={true_peak_db:.2f}:LRA={lra:.2f}:print_format=json"
+        )
+        measure = run_tool(
+            tools.ffmpeg, "-hide_banner", "-nostats", "-v", "info", "-xerror", "-err_detect", "explode",
+            "-protocol_whitelist", "file,pipe", "-i", source.resolve(), "-map", "0:a:0",
+            "-af", measure_filter, "-f", "null", "-",
+        )
+        stats = _parse_loudnorm_stats(measure.stderr)
+        if stats is not None:
+            filter_parts.append(
+                f"loudnorm=I={normalize_lufs:.2f}:TP={true_peak_db:.2f}:LRA={lra:.2f}"
+                f":measured_I={stats['input_i']:.2f}:measured_TP={stats['input_tp']:.2f}"
+                f":measured_LRA={stats['input_lra']:.2f}:measured_thresh={stats['input_thresh']:.2f}"
+                f":offset={stats['target_offset']:.2f}:linear=true:print_format=summary"
+            )
+            mastering_info = {
+                "method": "ffmpeg_loudnorm_2pass",
+                "target_lufs": normalize_lufs,
+                "true_peak_db": true_peak_db,
+                "measured_i_lufs": stats["input_i"],
+                "measured_tp_db": stats["input_tp"],
+                "measured_lra": stats["input_lra"],
+                "sample_rate": sample_rate,
+            }
+        else:
+            mastering_info = {
+                "method": "ffmpeg_fades_only_fallback",
+                "target_lufs": normalize_lufs,
+                "sample_rate": sample_rate,
+            }
+
+    filter_parts.extend([
+        "apad",
+        f"atrim=duration={duration}",
+        f"afade=t=in:d={fade_in:.3f}",
+        f"afade=t=out:st={duration - fade_out:.3f}:d={fade_out:.3f}",
+    ])
+    filters = ",".join(filter_parts)
     partial = output.with_suffix(".partial.wav")
     try:
         run_tool(
             tools.ffmpeg, "-v", "error", "-y", "-xerror", "-err_detect", "explode", "-protocol_whitelist",
             "file,pipe", "-i", source.resolve(), "-map", "0:a:0", "-af", filters,
-            "-c:a", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", "2", partial,
+            "-c:a", "pcm_s16le", "-ar", str(sample_rate), "-ac", "2", partial,
         )
         if partial.stat().st_size <= 44:
             raise RuntimeError("Audio mastering produced no samples.")
         partial.replace(output)
     finally:
         partial.unlink(missing_ok=True)
+    return mastering_info
 
