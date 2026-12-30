@@ -11,6 +11,7 @@ from PIL import Image, ImageOps
 
 from .assets import AssetProvenance, file_digest, provenance
 from .config import DEFAULT_NANO_BANANA_MODEL
+from .genai_client import IMAGE_TIMEOUT_MS, call_with_retry, create_genai_client, redact_secrets
 from .models import ContentProject
 from .visuals import THUMBNAIL_SIZE, VIDEO_SIZE, VisualResult
 
@@ -24,13 +25,7 @@ NANO_BANANA_LICENSE_NOTE = (
 
 
 def default_genai_client(api_key: str) -> Any:
-    try:
-        from google import genai
-    except ImportError as exc:
-        raise RuntimeError(
-            "google-genai is required for Nano Banana generation. Install dependencies with `pip install -e '.[dev]'`."
-        ) from exc
-    return genai.Client(api_key=api_key)
+    return create_genai_client(api_key, api_version="v1beta", timeout_ms=IMAGE_TIMEOUT_MS)
 
 
 def build_master_scene_prompt(project: ContentProject) -> str:
@@ -138,7 +133,23 @@ class NanoBananaVisualProvider:
     api_key: str
     model: str = DEFAULT_NANO_BANANA_MODEL
     video_size: tuple[int, int] = VIDEO_SIZE
+    max_attempts: int = 3
     client_factory: Callable[[str], Any] = default_genai_client
+
+    def _generate(self, client: Any, request_input: Any, label: str) -> tuple[Any, int]:
+        try:
+            return call_with_retry(
+                lambda: client.interactions.create(
+                    model=self.model,
+                    input=request_input,
+                    response_format={"type": "image"},
+                ),
+                max_attempts=self.max_attempts,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                redact_secrets(f"Nano Banana API request failed ({label}): {exc}", (self.api_key,))
+            ) from exc
 
     def create(self, project: ContentProject, output_dir: Path) -> VisualResult:
         if not self.api_key.strip():
@@ -148,16 +159,16 @@ class NanoBananaVisualProvider:
         timings: dict[str, float] = {}
         records: list[AssetProvenance] = []
         scenes: list[Path] = []
+        total_requests = 0
+        total_retries = 0
 
         # 1. Master scene (scene_01.jpg)
         master_prompt = build_master_scene_prompt(project)
         started = perf_counter()
-        master_response = client.interactions.create(
-            model=self.model,
-            input=master_prompt,
-            response_format={"type": "image"},
-        )
+        master_response, retries = self._generate(client, master_prompt, "scene_01")
         timings["nano_banana_scene_01"] = perf_counter() - started
+        total_requests += 1
+        total_retries += retries
         master_bytes, master_id = _extract_image_bytes(master_response)
         scene_01 = output_dir / "scene_01.jpg"
         _save_jpeg(master_bytes, scene_01, self.video_size, quality=93)
@@ -187,12 +198,14 @@ class NanoBananaVisualProvider:
         for index in (2, 3):
             var_prompt = build_scene_variation_prompt(project, index)
             started = perf_counter()
-            var_response = client.interactions.create(
-                model=self.model,
-                input=[var_prompt, _image_reference_part(ref_bytes)],
-                response_format={"type": "image"},
+            var_response, retries = self._generate(
+                client,
+                [var_prompt, _image_reference_part(ref_bytes)],
+                f"scene_0{index}",
             )
             timings[f"nano_banana_scene_0{index}"] = perf_counter() - started
+            total_requests += 1
+            total_retries += retries
             var_bytes, var_id = _extract_image_bytes(var_response)
             scene_path = output_dir / f"scene_0{index}.jpg"
             _save_jpeg(var_bytes, scene_path, self.video_size, quality=93)
@@ -217,12 +230,14 @@ class NanoBananaVisualProvider:
         # 3. Thumbnail (thumbnail.jpg) with crisp upper-left typography
         thumb_prompt = build_thumbnail_prompt(project)
         started = perf_counter()
-        thumb_response = client.interactions.create(
-            model=self.model,
-            input=[thumb_prompt, _image_reference_part(ref_bytes)],
-            response_format={"type": "image"},
+        thumb_response, retries = self._generate(
+            client,
+            [thumb_prompt, _image_reference_part(ref_bytes)],
+            "thumbnail",
         )
         timings["nano_banana_thumbnail"] = perf_counter() - started
+        total_requests += 1
+        total_retries += retries
         thumb_bytes, thumb_id = _extract_image_bytes(thumb_response)
         thumbnail_path = output_dir / "thumbnail.jpg"
         _save_jpeg(thumb_bytes, thumbnail_path, THUMBNAIL_SIZE, quality=92)
@@ -254,6 +269,13 @@ class NanoBananaVisualProvider:
                 "scene_count": len(scenes),
                 "video_size": list(self.video_size),
                 "synthetic_media_disclosure": True,
+                "api_usage": {
+                    "provider": "nano_banana",
+                    "model": self.model,
+                    "requests": total_requests,
+                    "retries": total_retries,
+                    "images_generated": len(records),
+                },
             },
             timings_seconds=timings,
         )
