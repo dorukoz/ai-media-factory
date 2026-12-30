@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -139,6 +140,20 @@ def _parse_loudnorm_stats(stderr: str) -> dict[str, float] | None:
     return stats
 
 
+def _parse_loudnorm_summary(stderr: str) -> dict[str, str | float]:
+    summary: dict[str, str | float] = {}
+    norm_match = re.search(r"Normalization Type\s*:\s*([A-Za-z]+)", stderr)
+    if norm_match:
+        summary["normalization_type"] = norm_match.group(1).lower()
+    out_i = re.search(r"Output Integrated\s*:\s*(-?[\d.]+)\s*LUFS", stderr)
+    if out_i:
+        summary["output_i_lufs"] = float(out_i.group(1))
+    out_tp = re.search(r"Output True Peak\s*:\s*(-?[\d.]+)\s*dBTP", stderr)
+    if out_tp:
+        summary["output_tp_db"] = float(out_tp.group(1))
+    return summary
+
+
 def master_audio(
     tools: MediaTools,
     source: Path,
@@ -152,8 +167,11 @@ def master_audio(
 ) -> dict:
     fade_in = min(0.6, duration * 0.1)
     fade_out = min(2.5, duration * 0.24)
-    filter_parts: list[str] = []
+    # Trim/pad BEFORE loudness measurement and normalization so Pass 1 and Pass 2
+    # operate on the exact same segment (H1 fix).
+    filter_parts: list[str] = ["apad", f"atrim=duration={duration}"]
     mastering_info: dict = {"method": "ffmpeg_fades_only", "target_lufs": None, "sample_rate": sample_rate}
+    used_two_pass = False
 
     if normalize_lufs is not None:
         measure_filter = (
@@ -164,15 +182,18 @@ def master_audio(
             tools.ffmpeg, "-hide_banner", "-nostats", "-v", "info", "-xerror", "-err_detect", "explode",
             "-protocol_whitelist", "file,pipe", "-i", source.resolve(), "-map", "0:a:0",
             "-af", measure_filter, "-f", "null", "-",
+            timeout=300,
         )
         stats = _parse_loudnorm_stats(measure.stderr)
         if stats is not None:
+            used_two_pass = True
             filter_parts.append(
                 f"loudnorm=I={normalize_lufs:.2f}:TP={true_peak_db:.2f}:LRA={lra:.2f}"
                 f":measured_I={stats['input_i']:.2f}:measured_TP={stats['input_tp']:.2f}"
                 f":measured_LRA={stats['input_lra']:.2f}:measured_thresh={stats['input_thresh']:.2f}"
                 f":offset={stats['target_offset']:.2f}:linear=true:print_format=summary"
             )
+            filter_parts.append(f"aresample={sample_rate}")
             mastering_info = {
                 "method": "ffmpeg_loudnorm_2pass",
                 "target_lufs": normalize_lufs,
@@ -190,19 +211,21 @@ def master_audio(
             }
 
     filter_parts.extend([
-        "apad",
-        f"atrim=duration={duration}",
         f"afade=t=in:d={fade_in:.3f}",
         f"afade=t=out:st={duration - fade_out:.3f}:d={fade_out:.3f}",
     ])
     filters = ",".join(filter_parts)
     partial = output.with_suffix(".partial.wav")
     try:
-        run_tool(
-            tools.ffmpeg, "-v", "error", "-y", "-xerror", "-err_detect", "explode", "-protocol_whitelist",
-            "file,pipe", "-i", source.resolve(), "-map", "0:a:0", "-af", filters,
+        log_level = "info" if used_two_pass else "error"
+        render = run_tool(
+            tools.ffmpeg, "-hide_banner", "-nostats", "-v", log_level, "-y", "-xerror", "-err_detect", "explode",
+            "-protocol_whitelist", "file,pipe", "-i", source.resolve(), "-map", "0:a:0", "-af", filters,
             "-c:a", "pcm_s16le", "-ar", str(sample_rate), "-ac", "2", partial,
+            timeout=300,
         )
+        if used_two_pass:
+            mastering_info.update(_parse_loudnorm_summary(render.stderr))
         if partial.stat().st_size <= 44:
             raise RuntimeError("Audio mastering produced no samples.")
         partial.replace(output)

@@ -10,12 +10,18 @@ from typing import Any
 
 from .assets import AssetProvenance, file_digest, provenance
 from .config import DEFAULT_LYRIA_MODEL
+from .genai_client import DEFAULT_TIMEOUT_MS, call_with_retry, create_genai_client, redact_secrets
 from .media_tools import MediaTools
 from .models import ContentProject
 from .music import MusicResult, master_audio
 
 LYRIA_SAMPLE_RATE = 48_000
 TARGET_LUFS = -14.0
+MAX_LYRIA_DURATION_SECONDS = 300
+MIN_REFERENCE_AUDIO_SECONDS = 3.0
+MAX_REFERENCE_AUDIO_BYTES = 20 * 1024 * 1024  # 20 MB inline payload guard
+DURATION_SHORTFALL_TOLERANCE_SECONDS = 1.0
+
 LYRIA_DISCLOSURE_NOTE = (
     "Contains AI-generated instrumental music produced with Google Lyria. "
     "Enable YouTube altered/synthetic content disclosure when uploading."
@@ -37,17 +43,7 @@ _MIME_EXTENSIONS = {
 
 
 def default_genai_client(api_key: str) -> Any:
-    try:
-        from google import genai
-        from google.genai import types
-    except ImportError as exc:
-        raise RuntimeError(
-            "google-genai is required for Lyria generation. Install dependencies with `pip install -e '.[dev]'`."
-        ) from exc
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(api_version="v1beta", timeout=300_000),
-    )
+    return create_genai_client(api_key, api_version="v1beta", timeout_ms=DEFAULT_TIMEOUT_MS)
 
 
 def build_lyria_prompt(project: ContentProject, *, has_reference_audio: bool = False) -> str:
@@ -110,22 +106,40 @@ def _extension_for_mime(mime_type: str) -> str:
     return guessed if guessed in (".wav", ".mp3", ".ogg", ".flac", ".m4a") else ".wav"
 
 
+def _probe_audio_duration(path: Path, tools: MediaTools) -> float | None:
+    try:
+        info = tools.probe(path)
+        raw_duration = info.get("format", {}).get("duration")
+        if raw_duration is not None:
+            return float(raw_duration)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
 def _prepare_reference_input(path: Path, tools: MediaTools) -> tuple[Path, str, str, float | None]:
     source = path.expanduser().resolve(strict=True)
     if source.suffix.lower() not in (".wav", ".mp3") or not source.is_file():
         raise ValueError("Reference audio must be a regular WAV or MP3 file.")
+    size = source.stat().st_size
+    if size == 0:
+        raise ValueError("Reference audio file is empty.")
+    if size > MAX_REFERENCE_AUDIO_BYTES:
+        raise ValueError(
+            f"Reference audio exceeds the {MAX_REFERENCE_AUDIO_BYTES // (1024 * 1024)} MB inline upload limit. "
+            "Trim to a 10–30 second instrumental motif or convert to MP3."
+        )
     mime_type = "audio/wav" if source.suffix.lower() == ".wav" else "audio/mpeg"
     digest = file_digest(source)
-    duration: float | None = None
-    try:
-        info = tools.probe(source)
-        raw_duration = info.get("format", {}).get("duration")
-        if raw_duration is not None:
-            duration = float(raw_duration)
-    except (OSError, RuntimeError, ValueError):
-        duration = None
-    if duration is not None and duration < 3.0:
-        raise ValueError("Reference audio must be at least 3 seconds long.")
+    info = tools.probe(source)
+    audio_streams = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "audio"]
+    video_streams = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "video"]
+    if len(audio_streams) != 1 or video_streams:
+        raise ValueError("Reference audio must contain exactly one audio stream and no video streams.")
+    raw_duration = info.get("format", {}).get("duration")
+    duration = float(raw_duration) if raw_duration is not None else None
+    if duration is not None and duration < MIN_REFERENCE_AUDIO_SECONDS:
+        raise ValueError(f"Reference audio must be at least {MIN_REFERENCE_AUDIO_SECONDS:.0f} seconds long.")
     return source, mime_type, digest, duration
 
 
@@ -137,13 +151,20 @@ class LyriaMusicProvider:
     seed: int | None = None
     target_lufs: float = TARGET_LUFS
     sample_rate: int = LYRIA_SAMPLE_RATE
+    max_duration_seconds: int = MAX_LYRIA_DURATION_SECONDS
+    allow_short_output: bool = False
+    max_attempts: int = 3
     client_factory: Callable[[str], Any] = default_genai_client
 
     def create(self, project: ContentProject, output_dir: Path, tools: MediaTools) -> MusicResult:
         if not self.api_key.strip():
             raise ValueError("GEMINI_API_KEY (or GOOGLE_API_KEY) is required for Lyria generation.")
+        if project.duration_seconds > self.max_duration_seconds:
+            raise ValueError(
+                f"Single-shot Lyria generation supports at most {self.max_duration_seconds} seconds "
+                f"(requested {project.duration_seconds}s). Generate shorter tracks and sequence them for long mixes."
+            )
 
-        ref_record: AssetProvenance | None = None
         ref_source: Path | None = None
         ref_sha256: str | None = None
         ref_duration: float | None = None
@@ -173,7 +194,13 @@ class LyriaMusicProvider:
             kwargs["config"] = {"seed": self.seed}
 
         gen_started = perf_counter()
-        response = client.interactions.create(**kwargs)
+        try:
+            response, retries = call_with_retry(
+                lambda: client.interactions.create(**kwargs),
+                max_attempts=self.max_attempts,
+            )
+        except Exception as exc:
+            raise RuntimeError(redact_secrets(f"Lyria API request failed: {exc}", (self.api_key,))) from exc
         generation_seconds = perf_counter() - gen_started
 
         audio_bytes, mime_type, interaction_id = _extract_audio_payload(response)
@@ -181,6 +208,17 @@ class LyriaMusicProvider:
         raw_path.write_bytes(audio_bytes)
         if raw_path.stat().st_size == 0:
             raise RuntimeError("Lyria returned empty audio output.")
+
+        raw_duration = _probe_audio_duration(raw_path, tools)
+        if (
+            not self.allow_short_output
+            and raw_duration is not None
+            and raw_duration < project.duration_seconds - DURATION_SHORTFALL_TOLERANCE_SECONDS
+        ):
+            raise RuntimeError(
+                f"Lyria returned {raw_duration:.2f}s of audio, shorter than requested "
+                f"{project.duration_seconds}s. Refusing to silently pad trailing silence."
+            )
 
         master_started = perf_counter()
         music_path = output_dir / "music.wav"
@@ -236,15 +274,16 @@ class LyriaMusicProvider:
             ),
         ]
         if ref_source is not None:
-            ref_record = provenance(
-                ref_source,
-                "reference_audio",
-                source=f"Local reference audio ({ref_source.name})",
-                license="User-supplied reference recording",
-                credit="Channel operator",
-                provider="import",
+            provenance_records.append(
+                provenance(
+                    ref_source,
+                    "reference_audio",
+                    source=f"Local reference audio ({ref_source.name})",
+                    license="User-supplied reference recording",
+                    credit="Channel operator",
+                    provider="import",
+                )
             )
-            provenance_records.append(ref_record)
 
         details = {
             "provider": "lyria",
@@ -254,9 +293,18 @@ class LyriaMusicProvider:
             "reference_audio": ref_source.name if ref_source else None,
             "reference_duration_seconds": ref_duration,
             "raw_audio_file": raw_path.name,
+            "raw_duration_seconds": raw_duration,
             "raw_mime_type": mime_type,
             "mastering": mastering_info,
             "synthetic_media_disclosure": True,
+            "api_usage": {
+                "provider": "lyria",
+                "model": self.model,
+                "requests": 1,
+                "retries": retries,
+                "audio_seconds_requested": project.duration_seconds,
+                "audio_seconds_returned": raw_duration,
+            },
         }
         return MusicResult(
             audio=music_path,

@@ -21,7 +21,7 @@ class ExampleMusic:
 @pytest.fixture
 def simulated_tools(monkeypatch):
     monkeypatch.setattr(production, "executable", lambda command, _variable: command)
-    monkeypatch.setattr(production, "run_tool", lambda *args: CompletedProcess(args, 0, "test version", ""))
+    monkeypatch.setattr(production, "run_tool", lambda *args, **_kwargs: CompletedProcess(args, 0, "test version", ""))
 
 
 def test_retry_preserves_failed_run_and_opens_manual_review(store, channel, tmp_path, monkeypatch, simulated_tools):
@@ -49,7 +49,7 @@ def test_retry_preserves_failed_run_and_opens_manual_review(store, channel, tmp_
         destination.write_bytes(b"test video")
 
     monkeypatch.setattr(production, "render_production_video", render)
-    monkeypatch.setattr(production, "verify_media", lambda *_: {"passed": True, "checks": {}})
+    monkeypatch.setattr(production, "verify_media", lambda *_, **__: {"passed": True, "checks": {}})
     next_id = production.produce_video(store, settings, channel, "Rain", 2, ExampleMusic())
     assert next_id != failed_id
     assert (failed_dir / "production_report.json").read_bytes() == failed_report
@@ -102,7 +102,7 @@ def test_failed_qa_blocks_final_file_and_manual_review(store, channel, tmp_path,
 
     report = {"passed": False, "checks": {"audio_duration": {"passed": False}}}
     monkeypatch.setattr(production, "render_production_video", render)
-    monkeypatch.setattr(production, "verify_media", lambda *_: report)
+    monkeypatch.setattr(production, "verify_media", lambda *_, **__: report)
     with pytest.raises(ProductionError, match="audio_duration"):
         production.produce_video(store, settings, channel, "Rain", 2, ExampleMusic())
     (failed_dir,) = settings.artifacts_root.iterdir()

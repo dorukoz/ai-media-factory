@@ -50,6 +50,7 @@ Implement the existing `MusicProvider.create` contract after explicit approval. 
 - Introduce schema migrations when the database shape changes. Evaluate persistence and scheduling limits once measured workload calls for them.
 - Track actual per-request API cost (including rejected/retried takes) once live Lyria and Nano Banana runs begin. Currently `production_report.json` marks external-provider runs with `api_status: "external_provider_used"` rather than reporting `$0`.
 - Verify live `lyria-4` and `gemini-nano-banana-3` API calls end-to-end with a real key before producing full 45–60 minute mixes. Keep `synthetic_media_disclosure` enabled on YouTube uploads.
+- Audit hardening completed on branch `fix/reliability-qa-audit`: fixed `loudnorm` Pass 2 trim order, added Lyria max/returned duration guards, centralized GenAI client (`v1beta`, timeouts, exponential backoff retries, secret redaction), frame-aligned `xfade`/`settb=AVTB`/smooth breathing `zoompan`, `draft`/`release` GOP profiles, expanded media QA (`yuv420p`, stereo, sample rate, `faststart`, `blackdetect`, optional `-14 LUFS`/True Peak, thumbnail 2 MB check), SQLite WAL + `busy_timeout` + `list`/`recover` CLI, `run_tool` timeouts, optional `[ai]` extra, and GitHub Actions CI.
 
 ## Later phases
 

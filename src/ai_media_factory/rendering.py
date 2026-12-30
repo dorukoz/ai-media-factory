@@ -13,6 +13,11 @@ from .visuals import VIDEO_SIZE
 
 FRAME_RATE = 24
 WARM_GRADE_FILTER = "eq=contrast=1.04:brightness=0.01:saturation=1.08:gamma=1.02"
+RENDER_PROFILES: dict[str, tuple[str, int]] = {
+    # (x264 preset, GOP size in frames — 48 = 2s keyframes at 24fps for YouTube)
+    "draft": ("veryfast", 48),
+    "release": ("medium", 48),
+}
 
 
 @lru_cache(maxsize=8)
@@ -25,8 +30,9 @@ def _ffmpeg_has_filter(ffmpeg_binary: str, filter_name: str) -> bool:
             text=True,
             errors="replace",
             check=False,
+            timeout=30,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     if result.returncode != 0:
         return False
@@ -36,7 +42,9 @@ def _ffmpeg_has_filter(ffmpeg_binary: str, filter_name: str) -> bool:
 
 def _escape_filter_path(path: Path) -> str:
     value = str(path.resolve())
-    return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    for char in ("\\", ":", "'", ",", ";", "[", "]", "%"):
+        value = value.replace(char, f"\\{char}")
+    return value
 
 
 def _render_title_overlay_png(text: str, destination: Path, video_size: tuple[int, int]) -> None:
@@ -60,28 +68,28 @@ def _ken_burns_filter(index: int, frames: int, video_size: tuple[int, int]) -> s
     width, height = video_size
     oversample_w = round(width * 1.15) // 2 * 2
     oversample_h = round(height * 1.15) // 2 * 2
-    step = 0.08 / max(frames, 1)
+    # Cap single-direction drift to smooth breathing cycles on long videos so
+    # zoompan coordinate rounding doesn't cause periodic pixel jumps (H4 fix).
+    cycle_frames = max(1, min(frames, FRAME_RATE * 90))
+    phase = f"(0.5-0.5*cos(2*PI*on/{cycle_frames}))"
     pattern = index % 3
     if pattern == 0:
-        # Gentle slow push-in toward center.
-        zoom = f"min(1.0+{step:.8f}*on,1.08)"
+        zoom = f"1.0+0.08*{phase}"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif pattern == 1:
-        # Subtle slow pan right at slight zoom.
         zoom = "1.06"
-        x = f"(iw-iw/zoom)*(on/{max(frames, 1)})"
+        x = f"(iw-iw/zoom)*{phase}"
         y = "ih/2-(ih/zoom/2)"
     else:
-        # Gentle slow pull-out revealing the full window.
-        zoom = f"max(1.08-{step:.8f}*on,1.0)"
+        zoom = f"1.08-0.08*{phase}"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     return (
         f"scale={oversample_w}:{oversample_h}:force_original_aspect_ratio=increase,"
         f"crop={oversample_w}:{oversample_h},"
         f"zoompan=z='{zoom}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={FRAME_RATE},"
-        "setsar=1,format=yuv420p"
+        "settb=AVTB,setsar=1,format=yuv420p"
     )
 
 
@@ -129,12 +137,24 @@ def _build_dynamic_command(
     title_overlay: str | None,
     warm_grade: bool,
     scratch: Path,
+    quality_profile: str = "draft",
+    font_file: Path | None = None,
 ) -> list[str]:
     width, height = video_size
     count = len(scenes)
-    fade_seconds = min(2.0, duration / (count * 2.5)) if count > 1 else 0.0
-    clip_seconds = (duration + (count - 1) * fade_seconds) / count
-    clip_frames = max(1, round(clip_seconds * FRAME_RATE))
+    total_frames = max(1, duration * FRAME_RATE)
+    if count > 1:
+        # Frame-exact crossfade math so xfade offsets never drift past stream EOF (H4 fix).
+        max_fade_frames = max(1, total_frames // (count * 3))
+        fade_frames = min(FRAME_RATE * 2, max_fade_frames)
+        clip_frames = max(fade_frames + 1, (total_frames + (count - 1) * fade_frames + count - 1) // count)
+        fade_seconds = fade_frames / FRAME_RATE
+        actual_clip_seconds = clip_frames / FRAME_RATE
+    else:
+        fade_frames = 0
+        fade_seconds = 0.0
+        clip_frames = total_frames
+        actual_clip_seconds = total_frames / FRAME_RATE
 
     command: list[str] = [
         tools.ffmpeg, "-hide_banner", "-v", "error", "-y", "-xerror", "-filter_threads", "2",
@@ -150,13 +170,13 @@ def _build_dynamic_command(
 
     current_label = "v0"
     if count > 1:
-        offset_step = clip_seconds - fade_seconds
+        offset_step = actual_clip_seconds - fade_seconds
         for index in range(1, count):
             offset = index * offset_step
             next_label = f"xf{index}"
             filter_chains.append(
-                f"[{current_label}][v{index}]xfade=transition=fade:duration={fade_seconds:.3f}"
-                f":offset={offset:.3f}[{next_label}]"
+                f"[{current_label}][v{index}]xfade=transition=fade:duration={fade_seconds:.6f}"
+                f":offset={offset:.6f}[{next_label}]"
             )
             current_label = next_label
 
@@ -172,8 +192,9 @@ def _build_dynamic_command(
             font_size = max(24, round(height * 0.032))
             margin_x = round(width * 0.035)
             margin_y = round(height * 0.055)
+            font_opt = f":fontfile='{_escape_filter_path(font_file)}'" if font_file else ""
             post_filters.append(
-                f"drawtext=textfile='{_escape_filter_path(title_file)}'"
+                f"drawtext=textfile='{_escape_filter_path(title_file)}'{font_opt}"
                 f":fontcolor=0xF6D8AA@0.90:fontsize={font_size}:x={margin_x}:y=h-th-{margin_y}"
                 ":shadowcolor=0x000000@0.65:shadowx=2:shadowy=2"
             )
@@ -194,6 +215,7 @@ def _build_dynamic_command(
         filter_chains.append(f"[{current_label}]{','.join(post_filters)}[vout]")
         current_label = "vout"
 
+    preset, gop = RENDER_PROFILES.get(quality_profile, RENDER_PROFILES["draft"])
     is_high_res = width >= 2560
     crf = "18" if is_high_res else "20"
     audio_bitrate = "256k" if is_high_res else "192k"
@@ -205,12 +227,17 @@ def _build_dynamic_command(
         "-map_metadata", "-1",
         "-t", str(duration),
         "-c:v", "libx264",
-        "-preset", "veryfast",
+        "-preset", preset,
         "-profile:v", "high",
+        "-g", str(gop),
+        "-bf", "2",
         "-threads", "3",
         "-crf", crf,
         "-pix_fmt", "yuv420p",
+        "-color_range", "tv",
         "-c:a", "aac",
+        "-ar", "48000",
+        "-ac", "2",
         "-b:a", audio_bitrate,
         "-movflags", "+faststart",
         str(partial),
@@ -229,6 +256,8 @@ def render_production_video(
     title_overlay: str | None = None,
     warm_grade: bool = False,
     motion: bool | None = None,
+    quality_profile: str = "draft",
+    font_file: Path | None = None,
 ) -> None:
     scenes = [image] if isinstance(image, Path) else list(image)
     if not scenes:
@@ -236,6 +265,7 @@ def render_production_video(
 
     use_dynamic = (len(scenes) > 1) if motion is None else motion
     use_dynamic = use_dynamic or warm_grade or bool(title_overlay and title_overlay.strip())
+    preset, gop = RENDER_PROFILES.get(quality_profile, RENDER_PROFILES["draft"])
 
     partial = destination.with_suffix(".partial.mp4")
     try:
@@ -248,10 +278,11 @@ def render_production_video(
                 tools.ffmpeg, "-hide_banner", "-v", "error", "-y", "-xerror", "-filter_threads", "1",
                 "-loop", "1", "-framerate", str(FRAME_RATE), "-protocol_whitelist", "file,pipe", "-i", scenes[0],
                 "-protocol_whitelist", "file,pipe", "-i", music, "-map", "0:v:0", "-map", "1:a:0",
-                "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1",
-                "-map_metadata", "-1", "-t", str(duration), "-c:v", "libx264", "-preset", "veryfast",
-                "-threads", "3", "-tune", "stillimage", "-crf", crf, "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", audio_bitrate, "-movflags", "+faststart", partial,
+                "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,format=yuv420p",
+                "-map_metadata", "-1", "-t", str(duration), "-c:v", "libx264", "-preset", preset,
+                "-g", str(gop), "-threads", "3", "-tune", "stillimage", "-crf", crf,
+                "-pix_fmt", "yuv420p", "-color_range", "tv",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", audio_bitrate, "-movflags", "+faststart", partial,
             )
         else:
             with TemporaryDirectory(prefix=".render-assets-", dir=destination.parent) as scratch:
@@ -265,6 +296,8 @@ def render_production_video(
                     title_overlay=title_overlay,
                     warm_grade=warm_grade,
                     scratch=Path(scratch),
+                    quality_profile=quality_profile,
+                    font_file=font_file,
                 )
                 run_tool(*command)
         if partial.stat().st_size == 0:

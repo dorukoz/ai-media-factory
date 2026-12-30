@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -6,6 +7,7 @@ from uuid import UUID
 
 from .assets import AssetInput, write_json
 from .config import Settings
+from .genai_client import redact_secrets
 from .media_qa import verify_media
 from .media_tools import MediaTools, executable, run_tool
 from .models import ChannelConfig
@@ -14,6 +16,8 @@ from .pipeline import project_run
 from .rendering import render_production_video
 from .storage import ProjectStore
 from .visuals import VIDEO_SIZE, LocalVisualProvider, VisualProvider
+
+logger = logging.getLogger(__name__)
 
 
 def produce_video(
@@ -30,18 +34,25 @@ def produce_video(
     title_overlay: str | None = None,
     warm_grade: bool = False,
     motion: bool | None = None,
+    quality_profile: str = "draft",
 ) -> UUID:
     started = perf_counter()
+    secret_values = (
+        (settings.gemini_api_key.get_secret_value(),)
+        if settings.gemini_api_key is not None
+        else ()
+    )
     with project_run(store, settings.artifacts_root, channel, topic, duration_seconds, creative_review=True) as run:
         project = run.project
         directory = project.artifact_dir
         candidate = directory / ".candidate.mp4"
         versions = {}
-        details: dict = {"video_size": list(video_size)}
+        details: dict = {"video_size": list(video_size), "quality_profile": quality_profile}
         timings = {}
         errors = []
         music_details: dict = {}
         visual_details: dict = {}
+        thumbnail_path: Path | None = None
 
         @contextmanager
         def stage(name: str) -> Iterator[None]:
@@ -59,12 +70,13 @@ def produce_video(
                     executable(settings.ffprobe_binary, "AMF_FFPROBE_BINARY"),
                 )
                 for name, command in (("ffmpeg", tools.ffmpeg), ("ffprobe", tools.ffprobe)):
-                    versions[name] = run_tool(command, "-version").stdout.splitlines()[0]
+                    versions[name] = run_tool(command, "-version", timeout=30).stdout.splitlines()[0]
 
             with stage("music"):
                 music = music_provider.create(project, directory, tools)
                 music_details = music.details
-                details.update(music.details)
+                details["music"] = music.details
+                details["provider"] = music.details.get("provider")
                 timings.update(music.timings_seconds)
                 write_json(directory / "asset_provenance.json", {
                     "assets": [record.model_dump() for record in music.provenance],
@@ -74,6 +86,9 @@ def produce_video(
             with stage("image"):
                 active_visual = visual_provider or LocalVisualProvider(image, video_size=video_size)
                 visual = active_visual.create(project, directory)
+                if not visual.scenes:
+                    raise ValueError("Visual provider returned no scene images.")
+                thumbnail_path = visual.thumbnail
                 visual_details = visual.details
                 timings.update(visual.timings_seconds)
                 details["placeholder_artwork"] = visual.placeholder
@@ -120,7 +135,7 @@ def produce_video(
                 })
 
             with stage("video_render"):
-                render_kwargs = {}
+                render_kwargs: dict = {}
                 if video_size != VIDEO_SIZE:
                     render_kwargs["video_size"] = video_size
                 if title_overlay is not None:
@@ -129,6 +144,8 @@ def produce_video(
                     render_kwargs["warm_grade"] = warm_grade
                 if motion is not None:
                     render_kwargs["motion"] = motion
+                if quality_profile != "draft":
+                    render_kwargs["quality_profile"] = quality_profile
                 render_target: Path | list[Path] = (
                     visual.scenes[0] if len(visual.scenes) == 1 else visual.scenes
                 )
@@ -137,7 +154,14 @@ def produce_video(
                 )
 
             with stage("media_qa"):
-                qa_kwargs = {} if video_size == VIDEO_SIZE else {"target_size": video_size}
+                qa_kwargs: dict = {}
+                if video_size != VIDEO_SIZE:
+                    qa_kwargs["target_size"] = video_size
+                mastering_target = (music_details.get("mastering") or {}).get("target_lufs")
+                if isinstance(mastering_target, (int, float)):
+                    qa_kwargs["target_lufs"] = float(mastering_target)
+                if thumbnail_path is not None and thumbnail_path.is_file():
+                    qa_kwargs["thumbnail"] = thumbnail_path
                 report = verify_media(candidate, music.audio, project.duration_seconds, tools, **qa_kwargs)
                 write_json(directory / "qa_report.json", report)
                 if not report["passed"]:
@@ -145,7 +169,8 @@ def produce_video(
                     raise RuntimeError(f"Technical media QA failed ({', '.join(failures)}). See qa_report.json.")
                 candidate.replace(directory / "final_video.mp4")
         except (Exception, KeyboardInterrupt) as exc:
-            errors.append({"stage": run.stage, "message": str(exc) or type(exc).__name__})
+            message = redact_secrets(str(exc) or type(exc).__name__, secret_values)
+            errors.append({"stage": run.stage, "message": message})
             raise
         finally:
             candidate.unlink(missing_ok=True)
@@ -153,22 +178,37 @@ def produce_video(
                 music_details.get("provider") == "lyria"
                 or visual_details.get("provider") == "nano_banana"
             )
+            api_usage = [
+                entry
+                for entry in (music_details.get("api_usage"), visual_details.get("api_usage"))
+                if entry
+            ]
             costs = (
                 {"api": None, "api_status": "external_provider_used", "hosting": 0}
                 if uses_paid_api
                 else {"api": 0, "hosting": 0}
             )
-            write_json(directory / "production_report.json", {
-                "project_id": str(project.id),
-                "result": "failed" if errors else "completed",
-                "duration_seconds": project.duration_seconds,
-                "elapsed_seconds": round(perf_counter() - started, 6),
-                "stage_seconds": {key: round(value, 6) for key, value in timings.items()},
-                "artifacts_bytes": {path.name: path.stat().st_size for path in sorted(directory.iterdir()) if path.is_file()},
-                "tools": versions,
-                "details": details,
-                "errors": errors,
-                "costs_usd": costs,
-            })
+            try:
+                artifacts_bytes = {
+                    path.name: path.stat().st_size for path in sorted(directory.iterdir()) if path.is_file()
+                }
+                write_json(directory / "production_report.json", {
+                    "project_id": str(project.id),
+                    "result": "failed" if errors else "completed",
+                    "duration_seconds": project.duration_seconds,
+                    "elapsed_seconds": round(perf_counter() - started, 6),
+                    "stage_seconds": {key: round(value, 6) for key, value in timings.items()},
+                    "artifacts_bytes": artifacts_bytes,
+                    "tools": versions,
+                    "details": details,
+                    "errors": errors,
+                    "api_usage": api_usage,
+                    "costs_usd": costs,
+                })
+            except OSError as report_exc:
+                logger.error(
+                    "production_report_write_failed",
+                    extra={"context": {"project_id": str(project.id), "error": redact_secrets(str(report_exc), secret_values)}},
+                )
 
     return project.id

@@ -9,19 +9,21 @@ from uuid import UUID
 
 from .assets import AssetInput
 from .config import Settings, load_channel
+from .genai_client import redact_secrets
 from .logging_setup import configure_logging
 from .lyria import LyriaMusicProvider
-from .models import ReviewStatus
+from .models import ProjectStatus, ReviewStatus
 from .music import SOUNDFONT_NAME, ImportMusicProvider, LocalMIDIMusicProvider, MusicProvider
 from .nano_banana import NanoBananaVisualProvider
 from .pipeline import ProductionError, produce_project
 from .production import produce_video
-from .rendering import render_video
+from .rendering import RENDER_PROFILES, render_video
 from .storage import ProjectStore
 from .visuals import RESOLUTION_PRESETS, LocalVisualProvider, VisualProvider
 
 logger = logging.getLogger(__name__)
-DEFAULT_CHANNEL = Path("channels/bosphorus-sessions.json")
+_PACKAGE_CHANNEL = Path(__file__).resolve().parents[2] / "channels" / "bosphorus-sessions.json"
+DEFAULT_CHANNEL = _PACKAGE_CHANNEL if _PACKAGE_CHANNEL.is_file() else Path("channels/bosphorus-sessions.json")
 
 
 def _asset_input(args: argparse.Namespace, name: str) -> AssetInput | None:
@@ -53,7 +55,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     production.add_argument("--topic", default="Rainy evening on the Bosphorus")
     production.add_argument("--duration-seconds", type=int, help="Override the channel's duration")
     production.add_argument("--channel-config", type=Path, default=DEFAULT_CHANNEL)
-    production.add_argument("--seed", type=int, default=42, help="Seed for the MIDI arrangement or Lyria")
+    production.add_argument("--seed", type=int, default=None, help="Optional seed (MIDI defaults to 42; omitted for Lyria unless set)")
+    production.add_argument(
+        "--quality-profile", choices=tuple(RENDER_PROFILES),
+        help="FFmpeg encoding profile (default: release for nano_banana, draft otherwise)",
+    )
     production.add_argument(
         "--audio-provider", choices=("fluidsynth", "lyria", "import"),
         help="Override AMF_AUDIO_PROVIDER (default: fluidsynth, or import when --music is given)",
@@ -95,6 +101,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     review.add_argument("project_id", type=UUID)
     review.add_argument("decision", choices=(ReviewStatus.APPROVED, ReviewStatus.REJECTED), type=ReviewStatus)
     review.add_argument("--note", help="Optional creative review notes")
+    listing = commands.add_parser("list", help="List recent projects as JSON")
+    listing.add_argument("--status", choices=tuple(s.value for s in ProjectStatus), help="Filter by project status")
+    listing.add_argument("--limit", type=int, default=50, help="Maximum projects to return")
+    commands.add_parser("recover", help="Mark leftover running projects as failed after an interrupted run")
     args = parser.parse_args(argv)
 
     configure_logging("INFO")
@@ -161,7 +171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 music_provider = LocalMIDIMusicProvider(
                     soundfont or settings.database_path.parent / "assets" / SOUNDFONT_NAME,
                     settings.fluidsynth_binary,
-                    args.seed,
+                    42 if args.seed is None else args.seed,
                 )
 
             visual_provider: VisualProvider
@@ -186,6 +196,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 title_overlay = None
 
+            quality_profile = args.quality_profile or (
+                "release" if visual_provider_name == "nano_banana" else "draft"
+            )
             project_id = produce_video(
                 store,
                 settings,
@@ -198,11 +211,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 video_size=video_size,
                 title_overlay=title_overlay,
                 warm_grade=args.warm_grade or visual_provider_name == "nano_banana",
+                quality_profile=quality_profile,
             )
             print(project_id)
         elif args.command == "review":
             store.record_review(args.project_id, args.decision, args.note)
             print(json.dumps(store.get_review(args.project_id), indent=2))
+        elif args.command == "list":
+            status_filter = ProjectStatus(args.status) if args.status else None
+            projects = store.list_projects(status_filter, limit=args.limit)
+            print(json.dumps([p.model_dump(mode="json") for p in projects], indent=2, ensure_ascii=False))
+        elif args.command == "recover":
+            recovered = store.recover_stale_projects()
+            print(json.dumps({"recovered": [str(pid) for pid in recovered]}, indent=2))
         else:
             project = store.get(args.project_id)
             if project is None:
@@ -219,7 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ProductionError:
         return 1
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
-        logger.error("command_failed", extra={"context": {"command": args.command, "error": str(exc)}})
+        logger.error("command_failed", extra={"context": {"command": args.command, "error": redact_secrets(str(exc))}})
         return 1
     except KeyboardInterrupt:
         logger.warning("command_interrupted", extra={"context": {"command": args.command}})

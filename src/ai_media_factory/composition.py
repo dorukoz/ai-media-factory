@@ -53,7 +53,11 @@ def write_composition(destination: Path, duration_seconds: int, seed: int) -> li
     end_beat = duration_seconds * BPM / 60
     end_tick = round(end_beat * TICKS_PER_BEAT)
     bar_count = math.ceil(end_beat / 4)
-    sections = {math.floor(bar_count * row[0] / 90): row for row in SECTIONS}
+    sections: dict[int, tuple[int, str, tuple[str, ...]]] = {}
+    for row in SECTIONS:
+        bar_idx = min(bar_count - 1, math.floor(bar_count * row[0] / 90))
+        if bar_idx not in sections:
+            sections[bar_idx] = row
     sections[0] = SECTIONS[0]
 
     song = MidiFile(ticks_per_beat=TICKS_PER_BEAT)
@@ -70,8 +74,9 @@ def write_composition(destination: Path, duration_seconds: int, seed: int) -> li
         start = max(0, round((beat + rng.uniform(-0.019, 0.019)) * TICKS_PER_BEAT))
         finish = min(end_tick, start + round(length * TICKS_PER_BEAT))
         if finish > start:
+            clamped_velocity = max(1, min(127, velocity + rng.randint(-4, 4)))
             events[channel].extend((
-                (start, Message("note_on", channel=channel, note=pitch, velocity=velocity + rng.randint(-4, 4))),
+                (start, Message("note_on", channel=channel, note=pitch, velocity=clamped_velocity)),
                 (finish, Message("note_off", channel=channel, note=pitch, velocity=0)),
             ))
 
