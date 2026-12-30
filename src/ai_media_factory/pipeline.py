@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from .genai_client import redact_secrets
 from .models import ChannelConfig, ContentPlan, ContentProject
 from .providers import mock_image, mock_music, mock_plan
 from .storage import ProjectStore
@@ -57,10 +58,16 @@ def project_run(
         run.stage = "completion"
         store.complete(project_id, creative_review=creative_review)
     except (Exception, KeyboardInterrupt) as exc:
-        reason = str(exc) or type(exc).__name__
+        reason = redact_secrets(str(exc) or type(exc).__name__)
         failure_context = {**context, "stage": run.stage, "error": reason}
         logger.error("project_failed", extra={"context": failure_context})
-        store.fail(project_id, reason)
+        try:
+            store.fail(project_id, reason)
+        except Exception as store_exc:
+            logger.error(
+                "project_fail_record_error",
+                extra={"context": {**context, "stage": run.stage, "error": redact_secrets(str(store_exc))}},
+            )
         if isinstance(exc, KeyboardInterrupt):
             raise
         raise ProductionError(reason) from exc

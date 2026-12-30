@@ -14,14 +14,16 @@ class ProjectStore:
         self.path = path
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, timeout=5.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection, connection:
+            connection.execute("PRAGMA journal_mode = WAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS projects (
@@ -69,6 +71,12 @@ class ProjectStore:
                     placeholder INTEGER NOT NULL DEFAULT 0,
                     recorded_at TEXT NOT NULL
                 )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_asset_provenance_project
+                ON asset_provenance(project_id)
                 """
             )
 
@@ -132,6 +140,42 @@ class ProjectStore:
             )
             if cursor.rowcount != 1:
                 raise ValueError(f"Project {project_id} has no production review record.")
+
+    def list_projects(self, status: ProjectStatus | None = None, *, limit: int = 50) -> list[ContentProject]:
+        with closing(self._connect()) as connection:
+            if status is None:
+                rows = connection.execute(
+                    "SELECT * FROM projects ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM projects WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+        projects = []
+        for row in rows:
+            values = dict(row)
+            values["channel"] = ChannelConfig.model_validate_json(values["channel"])
+            projects.append(ContentProject.model_validate(values))
+        return projects
+
+    def recover_stale_projects(self, reason: str = "Recovered after interrupted run.") -> list[UUID]:
+        """Mark leftover ``running`` projects as ``failed`` so operators can inspect or rerun."""
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as connection, connection:
+            rows = connection.execute(
+                "SELECT id FROM projects WHERE status = ?", (ProjectStatus.RUNNING,)
+            ).fetchall()
+            recovered = [UUID(row["id"]) for row in rows]
+            if recovered:
+                connection.execute(
+                    """
+                    UPDATE projects SET status = ?, updated_at = ?, error = ?
+                    WHERE status = ?
+                    """,
+                    (ProjectStatus.FAILED, now, reason, ProjectStatus.RUNNING),
+                )
+        return recovered
 
     def record_provenance(self, project_id: UUID, records: Sequence[AssetProvenance]) -> None:
         recorded_at = datetime.now(UTC).isoformat()
