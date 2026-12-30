@@ -191,6 +191,14 @@ def test_multi_scene_dynamic_render_loudnorm_and_1440p_qa(media_tools, tmp_path)
         title_overlay="Rain on the Bosphorus — Bosphorus Sessions",
         warm_grade=True,
     )
-    report = verify_media(video, music, 3, media_tools, target_size=target_size)
+    report = verify_media(
+        video, music, 3, media_tools, target_size=target_size, target_lufs=-14.0
+    )
     assert report["passed"], f"QA failed: {report}"
     assert report["checks"]["resolution"]["observed"] == target_size
+    assert report["checks"]["pixel_format"]["passed"]
+    assert report["checks"]["faststart"]["passed"]
+    assert report["checks"]["audio_channels"]["passed"]
+    assert report["checks"]["black_frames"]["passed"]
+    assert report["checks"]["integrated_loudness"]["passed"]
+    assert report["checks"]["true_peak"]["passed"]

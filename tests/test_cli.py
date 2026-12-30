@@ -95,3 +95,31 @@ def test_cli_rejects_reference_audio_with_fluidsynth(monkeypatch, capsys, tmp_pa
     assert code == 1
     assert "reference-audio" in capsys.readouterr().err
 
+
+def test_cli_list_and_recover_commands(monkeypatch, capsys, tmp_path, channel_path):
+    from ai_media_factory.models import ContentProject
+    from ai_media_factory.storage import ProjectStore
+    from ai_media_factory.config import load_channel
+
+    monkeypatch.setenv("AMF_DATA_DIR", str(tmp_path))
+    store = ProjectStore(tmp_path / "projects.sqlite3")
+    store.initialize()
+    stuck = ContentProject(
+        id=uuid4(),
+        channel=load_channel(channel_path),
+        topic="Interrupted session",
+        duration_seconds=30,
+        artifact_dir=tmp_path / "stuck",
+    )
+    store.create(stuck)
+    store.start(stuck.id)
+
+    assert cli.main(["list", "--status", "running"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [row["id"] for row in listed] == [str(stuck.id)]
+
+    assert cli.main(["recover"]) == 0
+    recovered = json.loads(capsys.readouterr().out)
+    assert recovered == {"recovered": [str(stuck.id)]}
+    assert store.get(stuck.id).status.value == "failed"
+

@@ -87,6 +87,8 @@ Defaults work with FFmpeg on `PATH`. Export overrides in the current shell. `.en
 | `AMF_LYRIA_MODEL` | `lyria-4` | Configurable Lyria model ID. |
 | `AMF_NANO_BANANA_MODEL` | `gemini-nano-banana-3` | Configurable Nano Banana model ID. |
 
+Use `ai-media-factory list [--status running]` to inspect recent runs and `ai-media-factory recover` to mark leftover `running` projects as `failed` after an interrupted process. Install optional AI provider dependencies with `pip install -e '.[ai]'` (included in `.[dev]`).
+
 ## Project layout
 
 | Path | Purpose |
